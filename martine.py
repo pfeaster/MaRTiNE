@@ -3,7 +3,7 @@
 """
 MaRTiNE: Magenta RealTime Numerical Explorer
 ============================================
-Version 1.1 - 12/20/2026
+Version 1.2 - 12/21/2026
 Developed by Patrick Feaster (griffonage.com)
 
 A single, version-toggleable tool for exploring embedding-space
@@ -1059,15 +1059,24 @@ def level_sweep_values(spec: dict) -> List[Optional[int]]:
 
 
 def level_sweep_token_strings(level_specs: List[dict], n_levels: int,
-                              mode: str = "combinations") -> List[List[Optional[int]]]:
+                              mode: str = "combinations",
+                              include_unchanged: bool = True) -> List[List[Optional[int]]]:
     """Token strings for the per-level sweep. A level with a single value
     (* , M or one number) is fixed and applies to every job. 'combinations':
     every combination of the swept levels' values. 'one_at_a_time': each
     swept level's values in turn, with the other swept levels left as they
     are (*), which keeps a wide survey of single levels manageable (12
-    levels x 1024 values = 12,288 jobs rather than 1024^12)."""
+    levels x 1024 values = 12,288 jobs rather than 1024^12).
+    include_unchanged=False leaves out the job in which every swept level
+    keeps its own token (*), e.g. when sweeping ~2 and the unaltered clip
+    already exists."""
     per_level = [level_sweep_values(sp) for sp in level_specs[:n_levels]]
     per_level += [[None]] * (n_levels - len(per_level))
+    if not include_unchanged:
+        swept = [i for i, vals in enumerate(per_level) if len(vals) > 1]
+        if swept:
+            grid = level_sweep_token_strings(level_specs, n_levels, mode, True)
+            return [g for g in grid if any(g[i] is not None for i in swept)]
     if mode == "one_at_a_time":
         fixed = [vals[0] if len(vals) == 1 else None for vals in per_level]
         out = []
@@ -4097,7 +4106,11 @@ def expand_style_token_jobs(cfg: SurveyConfig, base_jobs: List[dict]) -> List[di
     if t.get("level_specs"):
         # Per-level sweep: each of its token strings is laid over each Style
         # tokens string (its own '*' levels keep the Style tokens values).
-        grid = level_sweep_token_strings(t["level_specs"], n, t.get("level_mode", "combinations"))
+        grid = level_sweep_token_strings(t["level_specs"], n, t.get("level_mode", "combinations"),
+                                         t.get("level_include_unchanged", True))
+        if not grid:
+            raise ValueError("The token level sweep has nothing left to run without the "
+                             "unchanged tokens.")
         merged = []
         for ts in token_strings:
             for g in grid:
@@ -5891,6 +5904,10 @@ class App(tk.Tk):
             lvl_head, textvariable=self.tok_levels_mode_var, state="readonly", width=28,
             values=["one swept level at a time", "every combination of swept levels"])
         self.tok_levels_mode_box.pack(side="left", padx=4)
+        self.tok_levels_unchanged_var = tk.BooleanVar(value=True)
+        self.tok_levels_unchanged_check = ttk.Checkbutton(
+            lvl_head, text="Include unchanged tokens", variable=self.tok_levels_unchanged_var)
+        self.tok_levels_unchanged_check.pack(side="left", padx=(8, 0))
         self.tok_levels_frame = ttk.Frame(tok_frame)
         self.tok_level_rows = []
         for i in range(12):
@@ -5905,7 +5922,9 @@ class App(tk.Tk):
                        "value (M, or one number) is fixed: it applies to every job. Levels "
                        "with several values are swept: 'one swept level at a time' runs each "
                        "swept level's values with the other swept levels unchanged (the jobs "
-                       "add up); 'every combination' multiplies them. Applied on top of "
+                       "add up); 'every combination' multiplies them. Untick 'Include unchanged "
+                       "tokens' to leave out the job where every swept level keeps its own "
+                       "token (e.g. when that clip already exists). Applied on top of "
                        "Style tokens.", foreground="gray", wraplength=780,
                   justify="left")
         self.tok_levels_help.pack(anchor="w")
@@ -6629,6 +6648,7 @@ class App(tk.Tk):
             self.mrt3_levels_row.pack_forget()
         lv_on = ok and self.tok_levels_var.get()
         self.tok_levels_mode_box.configure(state=("readonly" if lv_on else "disabled"))
+        self.tok_levels_unchanged_check.configure(state=("normal" if lv_on else "disabled"))
         if lv_on:
             self.tok_levels_frame.pack(fill="x", after=self.tok_levels_anchor)
         else:
@@ -6676,6 +6696,9 @@ class App(tk.Tk):
             d["level_specs"] = level_specs
             d["level_mode"] = ("one_at_a_time" if self.tok_levels_mode_var.get()
                                .startswith("one") else "combinations")
+            if not self.tok_levels_unchanged_var.get():
+                # Stored only when off, so surveys saved before this existed resume.
+                d["level_include_unchanged"] = False
         if d["include_neg"]:
             d["neg_source"] = self._aux_source_key(self.tok_neg_source_var.get())
             d["neg_skews_str"] = self.tok_neg_skews_var.get()
