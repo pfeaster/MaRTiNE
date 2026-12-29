@@ -3,7 +3,7 @@
 """
 MaRTiNE: Magenta RealTime Numerical Explorer
 ============================================
-Version 1.2 - 12/21/2026
+Version 1.3 - 12/28/2026
 Developed by Patrick Feaster (griffonage.com)
 
 A single, version-toggleable tool for exploring embedding-space
@@ -4192,8 +4192,8 @@ def expand_style_token_jobs(cfg: SurveyConfig, base_jobs: List[dict]) -> List[di
 # Columns that only describe a result, or are worked out from the others
 # (survey manifests and Tokens Only CSVs carry them); skipped when read.
 JOB_CSV_IGNORED = {"index", "status", "output_path", "output_name", "tokens", "unedited_tokens",
-                   "negative_tokens", "same_tokens_as", "csv_row", "style_tokens_original",
-                   "style_tokens_edited", "style_tokens_negative"}
+                   "negative_tokens", "same_tokens_as", "same_tokens_through", "csv_row",
+                   "style_tokens_original", "style_tokens_edited", "style_tokens_negative"}
 
 _JOB_CSV_ALIASES = {"zero": "zero_out", "zeroout": "zero_out", "prompt": "text_prompt",
                     "top_k": "topk", "chunks": "num_chunks", "scale": "global_scale",
@@ -4312,6 +4312,10 @@ def read_job_csv(path: str, version: str) -> Tuple[List[str], List[dict]]:
         except StopIteration:
             raise ValueError("The job list CSV is empty.")
         keys = [job_csv_header(h) for h in header]
+        if "tokens" in keys:
+            # A Tokens Only CSV: its L1..Ln columns are the tokens each job
+            # worked out, not token settings, so they're skipped like "tokens".
+            keys = ["" if re.fullmatch(r"l\d+", k) else k for k in keys]
         known = set(job_csv_known_columns("MRT3")) | {f"l{i}" for i in range(1, 13)}
         unknown = [h for h, k in zip(header, keys) if k and k not in known
                    and k not in JOB_CSV_IGNORED]
