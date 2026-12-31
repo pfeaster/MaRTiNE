@@ -3,7 +3,7 @@
 """
 MaRTiNE: Magenta RealTime Numerical Explorer
 ============================================
-Version 1.3 - 12/28/2026
+Version 1.4 - 12/31/2026
 Developed by Patrick Feaster (griffonage.com)
 
 A single, version-toggleable tool for exploring embedding-space
@@ -788,6 +788,151 @@ def encode_start_point_tokens(model, source_path: str, mode: str,
     if window.shape[0] > 0:
         out[context_length_frames - window.shape[0]:] = window
     return out
+
+
+# ---------------------------------------------------------------------
+# Composite: the source running into its continuation, as one file
+# ---------------------------------------------------------------------
+# The source is cut where the continuation takes over (its end, or the
+# custom time) and joined to the result. Butting the two files together
+# would click or dip: the model's audio starts from a cold decoder, and the
+# codec's rendering of the source differs slightly from the source itself.
+# So a short "join" is decoded in one go from the last seed tokens plus the
+# first generated tokens, which carries the sound across the seam. The
+# source fades into the join while both are playing the same music, and the
+# join hands over to the normal result once the two are the same audio.
+
+COMPOSITE_SR = 48000
+COMPOSITE_FRAME = 1920           # samples per codec frame (40 ms)
+COMPOSITE_SEED_FRAMES = 40       # seed frames decoded ahead of the seam
+COMPOSITE_NEW_FRAMES = 25        # generated frames decoded after it
+COMPOSITE_WARM_FRAMES = 16       # start of the join left unused (decoder warm-up)
+COMPOSITE_FADE_S = 0.5           # source -> join
+
+
+def load_composite_source(path: str) -> np.ndarray:
+    """The whole source file as [N, 2] float32 at 48 kHz. Resampled in
+    one-minute blocks with a second of margin each side, so long files
+    don't need one huge FFT."""
+    import soundfile as sf
+    wav, sr = sf.read(path, always_2d=True, dtype="float32")
+    wav = np.repeat(wav, 2, axis=1) if wav.shape[1] == 1 else wav[:, :2]
+    if sr == COMPOSITE_SR:
+        return wav
+    n_out = int(round(len(wav) * COMPOSITE_SR / sr))
+    secs = int(np.ceil(len(wav) / sr))
+    padded = np.zeros(((secs + 2) * sr, 2), np.float32)
+    padded[sr:sr + len(wav)] = wav
+    blocks = []
+    for a in range(0, secs, 60):
+        b = min(secs, a + 60)
+        out = _resample_audio_fft(padded[a * sr:(b + 2) * sr], sr, COMPOSITE_SR)
+        blocks.append(out[COMPOSITE_SR:COMPOSITE_SR * (1 + b - a)])
+    return np.concatenate(blocks)[:n_out]
+
+
+def start_point_seam_seconds(mode: str, custom_time: float, total_seconds: float,
+                             window_length_seconds: float) -> float:
+    """Where in the source the seed tokens end, allowing for the encoders
+    rounding the window to whole 40 ms frames."""
+    ws, we = compute_time_window(mode, custom_time, total_seconds, window_length_seconds)
+    enc = max(0.0, ws - 2.0)
+    return enc + (int(round((ws - enc) * 25)) + int(round((we - ws) * 25))) / 25.0
+
+
+def _corr(a: np.ndarray, b: np.ndarray) -> float:
+    d = float(np.sqrt(np.sum(a * a, dtype=np.float64) * np.sum(b * b, dtype=np.float64)))
+    return float(np.sum(a * b, dtype=np.float64)) / d if d > 1e-9 else 0.0
+
+
+def _blend(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Crossfade a into b at constant loudness, whether they are the same
+    sound (equal gain) or unrelated ones (equal power)."""
+    x = (np.arange(len(a), dtype=np.float32)[:, None] + 0.5) / max(1, len(a)) * (np.pi / 2)
+    ga, gb = np.cos(x), np.sin(x)
+    return (a * ga + b * gb) / np.sqrt(1.0 + 2.0 * ga * gb * max(0.0, _corr(a, b)))
+
+
+def _slice_padded(x: np.ndarray, a: int, b: int) -> np.ndarray:
+    """x[a:b], with silence wherever that runs outside x."""
+    out = np.zeros((b - a, x.shape[1]), np.float32)
+    lo, hi = max(a, 0), min(b, len(x))
+    if hi > lo:
+        out[lo - a:hi - a] = x[lo:hi]
+    return out
+
+
+def _find_lag(ref: np.ndarray, src: np.ndarray, at: int, max_lag: int = 2880) -> int:
+    """Shift (samples, within 60 ms) that best lines src[at:] up with ref;
+    0 if they don't match clearly. Of near-equal matches, the smallest."""
+    r = ref.mean(axis=1).astype(np.float64)
+    w = _slice_padded(src, at - max_lag, at + len(ref) + max_lag).mean(axis=1).astype(np.float64)
+    n = 1 << int(np.ceil(np.log2(len(w) + len(r))))
+    xc = np.fft.irfft(np.fft.rfft(w, n) * np.conj(np.fft.rfft(r, n)), n)[:2 * max_lag + 1]
+    cs = np.concatenate([[0.0], np.cumsum(w * w)])
+    energy = cs[len(r):len(r) + 2 * max_lag + 1] - cs[:2 * max_lag + 1]
+    c = xc / np.sqrt(np.maximum(energy * np.sum(r * r), 1e-12))
+    if c.max() < 0.5:
+        return 0
+    near = np.flatnonzero(c >= c.max() - 0.01) - max_lag
+    return int(near[np.argmin(np.abs(near))])
+
+
+def build_composite(source: np.ndarray, seam_seconds: float, result: np.ndarray,
+                    result_lead: int = 0, join: Optional[np.ndarray] = None,
+                    join_seed: int = 0, gain: float = 1.0) -> Tuple[np.ndarray, str]:
+    """Source up to seam_seconds, then the result. All audio is [N, 2] at
+    48 kHz. result_lead: samples at the start of the result that come before
+    the first generated frame. join: decoded audio across the seam, whose
+    sample join_seed is the seam. gain: the level the model writes its
+    output at, relative to the source; undone here so the levels match.
+    Returns (audio, note for the log)."""
+    F = COMPOSITE_FRAME
+    source = np.asarray(source, np.float32)
+    seam = int(round(seam_seconds * COMPOSITE_SR))
+    cont = np.asarray(result, np.float32)[result_lead:]
+    out = None
+    if join is not None:
+        join = np.asarray(join, np.float32)
+        # Hand the join over to the result late enough for the result's cold
+        # start to have passed, clear of the join's own end.
+        sw = min(20 * F, len(join) - join_seed - F, len(cont))
+        warm = min(COMPOSITE_WARM_FRAMES * F, join_seed // 2)
+        fade = min(int(COMPOSITE_FADE_S * COMPOSITE_SR), join_seed - warm - F, seam - F)
+        if sw >= 8 * F and fade >= F:
+            a, b = join[join_seed + sw - 5 * F:join_seed + sw], cont[sw - 5 * F:sw]
+            quiet = max(float(np.abs(a).max()), float(np.abs(b).max())) < 1e-3
+            if quiet or _corr(a, b) > 0.9:
+                if not quiet:
+                    gain = float(np.sum(a * b, dtype=np.float64) / np.sum(a * a, dtype=np.float64))
+                cont = cont / gain
+                x = 2 * F
+                body = np.concatenate([join[:join_seed + sw - x],
+                                       _blend(join[join_seed + sw - x:join_seed + sw],
+                                              cont[sw - x:sw]),
+                                       cont[sw:]])
+                q = join_seed - F - fade          # fade start, in the join
+                lag = _find_lag(join[warm:join_seed], source, seam - (join_seed - warm))
+                p = max(0, seam + lag - F - fade)  # the same moment in the source
+                out = np.concatenate([source[:p],
+                                      _blend(_slice_padded(source, p, p + fade), body[q:q + fade]),
+                                      body[q + fade:]])
+                note = (f"continuation starts at {(p + fade + F) / COMPOSITE_SR:.2f}s, "
+                        f"with a {fade / COMPOSITE_SR:.2f}s fade leading up to it")
+    if out is None:
+        # No usable join: a plain short crossfade at the seam.
+        cont = cont / gain
+        more = len(source) - seam >= 2 * F
+        f = min(F if more else F // 4, len(cont))
+        at = seam if more else max(0, min(seam, len(source)) - f)
+        out = np.concatenate([source[:at], _blend(_slice_padded(source, at, at + f), cont[:f]),
+                              cont[f:]])
+        note = f"plain {f / COMPOSITE_SR * 1000:.0f} ms crossfade at {at / COMPOSITE_SR:.2f}s"
+    peak = float(np.max(np.abs(out))) if len(out) else 0.0
+    if peak > 0.999:
+        out = out * (0.999 / peak)
+        note += f"; scaled by {0.999 / peak:.2f} to avoid clipping"
+    return out.astype(np.float32), note
 
 
 def load_style_audio_slice(model, source_path: str, mode: str, custom_time: float,
@@ -1645,6 +1790,47 @@ class Backend:
     def write(self, audio_obj, path: str):
         audio_obj.write(path)
 
+    # Composite of source + continuation (MRT1 and MRT2-Torch starting
+    # points): switched on from the GUI before each run.
+    write_composite = False
+    _composite = None       # (audio, note), made by run_job()
+    _composite_src = None   # (key, audio): the last source loaded
+
+    def _make_composite(self, path, mode, custom_time, window_seconds, result, get_join,
+                        result_lead=0, gain=1.0):
+        """Build the composite for the job just generated. A problem here is
+        logged and never costs the job its normal result."""
+        try:
+            key = (path, os.path.getmtime(path))
+            if self._composite_src is None or self._composite_src[0] != key:
+                self._composite_src = (key, load_composite_source(path))
+            source = self._composite_src[1]
+            seam = start_point_seam_seconds(mode, custom_time, len(source) / COMPOSITE_SR,
+                                            window_seconds)
+            join, join_seed = None, 0
+            try:
+                join, join_seed = get_join()
+            except Exception as e:
+                self.log(f"[{self.name}] Couldn't decode across the join "
+                         f"({type(e).__name__}: {e}); using a plain crossfade.")
+            self._composite = build_composite(source, seam, result, result_lead, join,
+                                              join_seed, gain)
+        except Exception:
+            self.log(f"[{self.name}] Composite not made:\n{traceback.format_exc()}")
+
+    def write_extras(self, path: str):
+        """Files that go alongside the result just written."""
+        made, self._composite = self._composite, None
+        if made is None:
+            return
+        out = os.path.splitext(path)[0] + "_composite.wav"
+        try:
+            import soundfile as sf
+            sf.write(out, made[0], COMPOSITE_SR)
+            self.log(f"[{self.name}] Composite: {made[1]} -> {out}")
+        except Exception:
+            self.log(f"[{self.name}] Composite not written:\n{traceback.format_exc()}")
+
     # The last job's style tokens: (unedited, edited or None, negative or
     # None), read by SurveyRunner for the log and the manifest.
     _job_tokens = None
@@ -1760,6 +1946,7 @@ class MRT1Backend(Backend):
             state.context_tokens = encode_start_point_tokens(
                 model, start_point_path, start_point_mode, start_point_time
             )
+            seed_tokens = np.array(state.context_tokens)
 
         # Negative prompt / token edits (see mrt1_style_token_override()).
         # The skews are the same for every chunk, so the edited tokens are
@@ -1793,7 +1980,7 @@ class MRT1Backend(Backend):
 
         def _gen(i, state):
             modified_emb = intervene(style_emb, skews, zero_out, i, global_scale=global_scale)
-            return model.generate_chunk(
+            waveform, state = model.generate_chunk(
                 state=state,
                 style=modified_emb,
                 seed=chunk_seeds[i],
@@ -1801,6 +1988,12 @@ class MRT1Backend(Backend):
                 topk=topk,
                 guidance_weight=guidance,
             )
+            if i == 0 and start_point_path:
+                # The first chunk's own tokens, for the composite. Kept on
+                # the chunk so they follow it into the shared-opening cache.
+                waveform.first_tokens = np.array(
+                    state.context_tokens[-model.config.chunk_length_frames:])
+            return waveform, state
 
         cache = extra.get("diverge_cache")
         with mrt1_style_token_override(model, pos_tokens, neg_tokens):
@@ -1819,6 +2012,21 @@ class MRT1Backend(Backend):
                     log=self.log, tag="MRT1", state=state)
 
         full_audio = self._audio.concatenate(chunks)
+        if start_point_path and self.write_composite:
+            def get_join():
+                valid = int(np.sum(np.all(seed_tokens >= 0, axis=1)))
+                k = min(valid, COMPOSITE_SEED_FRAMES)
+                toks = np.concatenate([seed_tokens[len(seed_tokens) - k:],
+                                       chunks[0].first_tokens]).astype(np.int32)
+                return model.codec.decode(toks).samples, k * COMPOSITE_FRAME
+
+            # MRT1's audio opens with one crossfade length of filler before
+            # the first generated frame, so the composite skips that.
+            self._make_composite(
+                start_point_path, start_point_mode, start_point_time,
+                model.config.context_length_frames / model.config.codec_frame_rate,
+                full_audio.samples, get_join,
+                result_lead=model.config.crossfade_length_samples)
         return full_audio, full_audio.seconds, full_audio.sample_rate
 
 
@@ -2692,6 +2900,44 @@ class MRT2TorchBackend(Backend):
         self._start_point_rvq_encode = rvq_encode
         self.log("[MRT2-Torch] SpectroStream encoder ready.")
 
+    @contextlib.contextmanager
+    def _capture_codes(self, wanted: bool):
+        """Keep the first generated token frames, which generate() doesn't
+        return, by listening in on its call to the audio decoder. The audio
+        itself is untouched."""
+        self._join_new = []
+        if not wanted or not hasattr(self.model, "decode_stream"):
+            yield
+            return
+        model, original = self.model, self.model.decode_stream
+
+        def listening(new_codes, *args, **kwargs):
+            if sum(c.shape[1] for c in self._join_new) < COMPOSITE_NEW_FRAMES:
+                self._join_new.append(new_codes.detach().clone())
+            return original(new_codes, *args, **kwargs)
+
+        model.decode_stream = listening
+        try:
+            yield
+        finally:
+            del model.decode_stream
+
+    def _decode_join(self):
+        """Decode the seed's last frames and the first generated ones in one
+        go: (audio, sample where the generated part starts)."""
+        if self._join_seed is None or not self._join_new:
+            raise RuntimeError("the tokens around the join weren't available")
+        new = self._torch.cat(self._join_new, dim=1)[:, :COMPOSITE_NEW_FRAMES]
+        codes = self._torch.cat([self._join_seed.to(new.device, new.dtype), new], dim=1)
+        wav = self.model.decode_stream(codes, self.model.init_decode_state())
+        return _to_numpy_wav(wav.float()), self._join_seed.shape[1] * COMPOSITE_FRAME
+
+    def _torch_composite(self, path, mode, custom_time, duration, full_wav):
+        if path and self.write_composite:
+            # generate() writes its audio at half level (_float_to_int16()).
+            self._make_composite(path, mode, custom_time, float(duration) if duration else 8.0,
+                                 full_wav, self._decode_join, gain=0.5)
+
     def _build_start_point_state(self, style_tokens, start_point_path, start_point_mode,
                                   start_point_time, start_point_duration,
                                   guidance, cfg_notes, cfg_drums, seed):
@@ -2713,7 +2959,9 @@ class MRT2TorchBackend(Backend):
             style_tokens, None, None, float(guidance), float(cfg_notes), float(cfg_drums))
         source_frame = model.depthformer.encode(cond).to(model._dt)
         dstate = model.depthformer.decoder.init_streaming_f(1, model._dev, model._dt)
-        model.prefill_f(dstate, source_frame, seed_codes.to(model._dev))
+        seed_frames = model.prefill_f(dstate, source_frame, seed_codes.to(model._dev))
+        self._join_seed = (seed_frames[:, -COMPOSITE_SEED_FRAMES:]
+                           if self.write_composite and seed_frames is not None else None)
         gen = torch.Generator(device=model._dev).manual_seed(seed)
         return {"dstate": dstate, "gen": gen, "decode_state": model.init_decode_state()}
 
@@ -2739,7 +2987,8 @@ class MRT2TorchBackend(Backend):
         # single call, and a common cause of PyTorch inference being
         # unexpectedly slow. Harmless to nest even if generate() already
         # does this internally.
-        with self._torch.inference_mode():
+        with self._torch.inference_mode(), self._capture_codes(
+                bool(start_point_path) and self.write_composite):
             model = self.model
             frames_per_chunk = int(extra.get("frames_per_chunk", MRT2Backend.FRAMES_PER_CHUNK_DEFAULT))
 
@@ -2806,6 +3055,8 @@ class MRT2TorchBackend(Backend):
                         self.log(f"[MRT2-Torch]   ...{i + 1}/{num_frames} frames generated")
 
                 full_wav = np.concatenate(chunks, axis=0)
+                self._torch_composite(start_point_path, start_point_mode, start_point_time,
+                                      start_point_duration, full_wav)
                 seconds = full_wav.shape[0] / self.SAMPLE_RATE
                 return full_wav, seconds, self.SAMPLE_RATE
 
@@ -2833,6 +3084,8 @@ class MRT2TorchBackend(Backend):
                 chunks.append(_to_numpy_wav(wav))
 
             full_wav = np.concatenate(chunks, axis=0)
+            self._torch_composite(start_point_path, start_point_mode, start_point_time,
+                                  start_point_duration, full_wav)
             seconds = full_wav.shape[0] / self.SAMPLE_RATE
             return full_wav, seconds, self.SAMPLE_RATE
 
@@ -4925,6 +5178,7 @@ class SurveyRunner:
         job["status"] = "running"
         save_state(self.cfg.output_dir, fingerprint, jobs)
         self.backend._job_tokens = None
+        self.backend._composite = None
         t_job = time.time()
         try:
             audio_obj, seconds, sr = self.backend.run_job(
@@ -4953,6 +5207,7 @@ class SurveyRunner:
                 extra=self._job_extra(job),
             )
             self.backend.write(audio_obj, path)
+            self.backend.write_extras(path)
             job["status"] = "done"
             job["output_path"] = path
             self.log(f"[{i}/{total}] FINISHED: {seconds:.2f}s @ {sr}Hz -> {path}")
@@ -5693,6 +5948,13 @@ class App(tk.Tk):
             start_mode_row, textvariable=self.start_point_duration_var, width=6)
         self.start_point_duration_entry.pack(side="left", padx=(4, 0))
 
+        self.start_composite_var = tk.BooleanVar(value=False)
+        self.start_composite_check = ttk.Checkbutton(
+            start_frame, text="Also write a composite (_composite.wav): the source, up to where the "
+                              "continuation takes over, running into the result",
+            variable=self.start_composite_var)
+        self.start_composite_check.pack(anchor="w", pady=2)
+
         ttk.Label(start_frame,
                   text="MRT1: seeds the 10-second rolling audio context from a slice of the "
                        "source file (context_tokens), so generation continues from that point "
@@ -5708,7 +5970,10 @@ class App(tk.Tk):
                        "accepted and resampled automatically as needed. Shorter sources (or "
                        "times near the start) simply give the model less context to work with. "
                        "Folder mode surveys every audio file in the folder as its own sweep "
-                       "axis. Not supported on the JAX MRT2 backend.",
+                       "axis. Not supported on the JAX MRT2 backend. Composite: with a custom "
+                       "time, the source is cut at that time, since that is where the "
+                       "continuation starts. It is written only for jobs generated while the box "
+                       "is ticked, not for ones skipped as already done.",
                   foreground="gray", wraplength=780, justify="left").pack(anchor="w", pady=(4, 0))
 
 
@@ -6745,6 +7010,7 @@ class App(tk.Tk):
         # window length is fixed by context_length_frames.
         duration_active = active and is_mrt2_torch
         self.start_point_duration_entry.configure(state=("normal" if duration_active else "disabled"))
+        self.start_composite_check.configure(state=state)
         # Tethering's "requires starting point" constraint can change here too.
         self._update_style_audio_enabled()
 
@@ -7073,6 +7339,7 @@ class App(tk.Tk):
 
         if hasattr(self.backend, "write_sum_mix"):
             self.backend.write_sum_mix = (cfg.version == "MRT3" and self.mrt3_write_sum_var.get())
+        self.backend.write_composite = bool(self.start_composite_var.get())
         self.runner = SurveyRunner(self.backend, cfg, log=self._log)
         self._progress_kind = "survey"
         self.run_btn.configure(state="disabled")
